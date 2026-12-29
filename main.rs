@@ -11,8 +11,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 #[derive(Debug, TryFromBytes, IntoBytes, KnownLayout, Immutable, PartialEq)]
 #[repr(u32)]
 enum IsTaken {
-    Taken = 0xDEADBEEF,
-    NotTaken = 0xDEADC00E,
+    Taken = 0xDEAD_BEEF,
+    NotTaken = 0xDEAD_C0DE,
 }
 
 #[derive(Debug, TryFromBytes, IntoBytes, KnownLayout, Immutable)]
@@ -21,10 +21,11 @@ struct UsedBlock {
     size: u32,
     taken: IsTaken,
 }
+const HEADER_SZ: u32 = size_of::<UsedBlock>() as u32;
 
 impl UsedBlock {
-    fn set(&mut self, size: usize) {
-        self.size = size as u32;
+    fn set(&mut self, size: u32) {
+        self.size = size;
         self.taken = IsTaken::Taken;
     }
 }
@@ -44,25 +45,28 @@ impl FreeBlock {
         self.next = next;
         self.prev = prev;
     }
+    
+    fn set_init(&mut self, size: u32, next: u32, prev: u32) {
+        self.size = size;
+        self.taken = IsTaken::NotTaken;
+        self.next = next;
+        self.prev = prev;
+    }
 }
 
 #[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct FreeListMeta {
-    size: usize,
-    tail: usize,
-    free_list: usize,
-    waste: usize,
+    size: u32,
+    free_list: u32,
 }
 
-const HEAP_BASE: usize = size_of::<FreeListMeta>();
+const HEAP_BASE: u32 = size_of::<FreeListMeta>() as u32;
 
 impl FreeListMeta {
-    fn set(&mut self, size: usize) {
+    fn set(&mut self, size: u32) {
         self.size = size;
-        self.tail = HEAP_BASE;
-        self.free_list = 0;
-        self.waste = 0;
+        self.free_list = HEAP_BASE;
     }
 }
 
@@ -76,23 +80,30 @@ impl fmt::Display for FreeList {
         if self.heap.is_null() {
             write!(f, "NULL")
         } else {
-            let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap as *mut FreeListMeta) };
+            let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap.cast::<FreeListMeta>()) };
             writeln!(f, "FreeList:")?;
             writeln!(f, "\tsize: {}", metadata.size)?;
-            writeln!(f, "\ttail: {}", metadata.tail)?;
             writeln!(f, "\tfree-list: {}", metadata.free_list)?;
-            
+
             let mut next = metadata.free_list;
             while next != 0 {
-                let free_block: &FreeBlock = unsafe { & *(self.heap.add(next) as *const FreeBlock) };
-                writeln!(f, "\t\tsize: {}, next: {}, prev: {}", free_block.size, free_block.next, free_block.prev)?;
-                next = free_block.next as usize;
+                let free_block: &FreeBlock = unsafe {
+                    &*(self.heap.add(usize::try_from(next).unwrap()).cast::<FreeBlock>())
+                };
+                writeln!(
+                    f,
+                    "\t\tsize: {}, prev: {}, next: {}",
+                    free_block.size, free_block.prev, free_block.next
+                )?;
+                next = free_block.next;
             }
 
             Ok(())
         }
     }
 }
+
+const MINP: u32 = 16;
 
 impl FreeList {
     fn new() -> Self {
@@ -101,13 +112,21 @@ impl FreeList {
         }
     }
 
-    fn init(&mut self, size: usize) -> Result<(), ()> {
-        let size_to_request = size + size_of::<FreeListMeta>();
+    fn is_splittable(block: &FreeBlock, request: u32) -> bool {
+        let size = block.size; 
+
+        let (_, overflow) = size.overflowing_sub(request + HEADER_SZ + MINP);
+
+        !overflow
+    }
+
+    fn init(&mut self, size: u32) -> Result<(), ()> {
+        let size_to_request = size + u32::try_from(size_of::<FreeListMeta>()).unwrap();
 
         let ptr = unsafe {
             libc::mmap(
                 ptr::null_mut(),
-                size_to_request,
+                usize::try_from(size_to_request).unwrap(),
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1, // No file descriptor
@@ -119,61 +138,86 @@ impl FreeList {
             return Err(());
         }
 
-        self.heap = ptr as *mut u8;
+        self.heap = ptr.cast::<u8>();
 
-        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap as *mut FreeListMeta) };
+        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap.cast::<FreeListMeta>()) };
         metadata.set(size);
+
+        let block: &mut FreeBlock = unsafe {
+            &mut *(self.heap.add(usize::try_from(HEAP_BASE).unwrap()).cast::<FreeBlock>())
+        };
+        block.set_init(size - HEADER_SZ, 0, 0);
 
         println!("OK");
 
         Ok(())
     }
 
-    fn alloc(&mut self, size: usize) {
+    fn alloc(&mut self, size: u32) {
         if self.heap.is_null() {
             println!("OOM");
         }
 
-        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap as *mut FreeListMeta) };
-
-        let block_sz = cmp::max(size, 16);
+        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap.cast::<FreeListMeta>()) };
 
         // 1. Look for a whole big enough
-        let mut prev_link = 0usize;
+        let mut prev_link = 0u32;
         let mut cur_link = metadata.free_list;
         while cur_link != 0 {
-            let cur_block: &mut FreeBlock =
-                unsafe { &mut *(self.heap.wrapping_add(cur_link) as *mut FreeBlock) };
+            let cur_block: &mut FreeBlock = unsafe {
+                &mut *(self.heap.add(usize::try_from(cur_link).unwrap()).cast::<FreeBlock>())
+            };
 
             // We found a block that fits!
-            if cur_block.size as usize >= size {
-                cur_block.taken = IsTaken::Taken; 
+            if cur_block.size >= size {
+                // Do we need to split this??
+                if Self::is_splittable(cur_block, size) {
+                    let other_block: &mut FreeBlock = unsafe {
+                        &mut *(self.heap.add(usize::try_from(cur_link + size + HEADER_SZ).unwrap()).cast::<FreeBlock>())
+                    };
 
-                metadata.waste += cur_block.size as usize - size;
+                    // Inserting the block at the head
+                    // Most likely will be a largish block so next alloc will quickly grab the
+                    // largest block. Unsure if that is a good thing or not
+                    other_block.size = cur_block.size - HEADER_SZ - size;
+                    other_block.set(cur_link, 0);
+                    metadata.free_list = cur_link + size + HEADER_SZ;
+
+                    cur_block.prev = metadata.free_list;
+                    cur_block.size = size;
+                    prev_link = metadata.free_list;
+                }
+
+                // println!("TEST: {}", self);
+
+                cur_block.taken = IsTaken::Taken;
 
                 // We are at head of the list
                 if prev_link == 0 {
                     // Remove this node from the list
-                    metadata.free_list = cur_block.next as usize;
+                    metadata.free_list = cur_block.next;
 
                     // If there is a next node, fix the pointers
                     if cur_block.next != 0 {
-                        let next_block: &mut FreeBlock =
-                            unsafe { &mut *(self.heap.add(cur_block.next as usize) as *mut FreeBlock) };
+                        let next_block: &mut FreeBlock = unsafe {
+                            &mut *(self.heap.add(usize::try_from(cur_block.next).unwrap()).cast::<FreeBlock>())
+                        };
                         next_block.prev = 0;
                     }
                 }
                 // We are not at the head
                 else {
-                    let prev_block: &mut FreeBlock =
-                        unsafe { &mut *(self.heap.wrapping_add(prev_link) as *mut FreeBlock) };
+                    let prev_block: &mut FreeBlock = unsafe {
+                        &mut *(self.heap.add(usize::try_from(prev_link).unwrap()).cast::<FreeBlock>())
+                    };
                     prev_block.next = cur_block.next;
 
                     // If there is a next node, fix the pointers
                     if cur_block.next != 0 {
-                        let next_block: &mut FreeBlock =
-                            unsafe { &mut *(self.heap.add(cur_block.next as usize) as *mut FreeBlock) };
-                        next_block.prev = prev_link as u32;
+                        let next_block: &mut FreeBlock = unsafe {
+                            &mut *(self.heap.add(usize::try_from(cur_block.next).unwrap()).cast::<FreeBlock>())
+                        };
+                        next_block.prev = prev_link;
                     }
                 }
 
@@ -183,94 +227,43 @@ impl FreeList {
             }
 
             prev_link = cur_link;
-            cur_link = cur_block.next as usize;
-        }
-
-        // 2. Allocate to the tail
-        if (metadata.tail + 8 + block_sz) > metadata.size {
-            println!("OOM");
-        } else {
-            // allocate a block
-            let block_header: &mut UsedBlock =
-                unsafe { &mut *(self.heap.wrapping_add(metadata.tail) as *mut UsedBlock) };
-
-            block_header.set(block_sz);
-            metadata.waste += block_sz - size;
-
-            println!("{}", metadata.tail + 8 - HEAP_BASE);
-
-            // save the metadata
-            metadata.tail += 8 + block_sz;
+            cur_link = cur_block.next;
         }
     }
 
-    fn free(&mut self, addr: usize) {
+    fn free(&mut self, addr: u32) {
         if self.heap.is_null() {
             println!("OOM");
         }
 
-        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap as *mut FreeListMeta) };
+        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap.cast::<FreeListMeta>()) };
 
         let header_addr = addr - 8 + HEAP_BASE;
-        let free_block: &mut FreeBlock =
-            unsafe { &mut *(self.heap.wrapping_add(header_addr) as *mut FreeBlock) };
+        let free_block: &mut FreeBlock = unsafe {
+            &mut *(self.heap.add(usize::try_from(header_addr).unwrap()).cast::<FreeBlock>())
+        };
 
         if free_block.taken != IsTaken::Taken {
             println!("BAD");
             return;
         }
 
-        // Initialize the free list
-        if metadata.free_list == 0 {
-            metadata.free_list = header_addr;
-            // Only item in the link list
-            free_block.set(0, 0);
-        }
-        // Append to the end of the free_list
-        else {
-            let mut free: &mut FreeBlock =
-                unsafe { &mut *(self.heap.wrapping_add(metadata.free_list) as *mut FreeBlock) };
-            let mut free_addr = metadata.free_list;
+        let mut free: &mut FreeBlock = unsafe {
+            &mut *(self.heap.add(usize::try_from(metadata.free_list).unwrap()).cast::<FreeBlock>())
+        };
+        let mut free_addr = metadata.free_list;
 
-            while free.next != 0 {
-                free_addr = free.next as usize;
-                free = unsafe { &mut *(self.heap.wrapping_add(free_addr) as *mut FreeBlock) };
-            }
-
-            free.next = header_addr as u32;
-            free_block.set(0, free_addr as u32);
+        while free.next != 0 {
+            free_addr = free.next;
+            free = unsafe {
+                &mut *(self.heap.add(usize::try_from(free_addr).unwrap()).cast::<FreeBlock>())
+            };
         }
+
+        free.next = header_addr;
+        free_block.set(0, free_addr);
 
         println!("OK");
-    }
-
-    fn free_list(&self) {
-        if self.heap.is_null() {
-            println!("OOM");
-            return;
-        }
-
-        let metadata: &FreeListMeta = unsafe { & *(self.heap as *const FreeListMeta) };
-        let mut offset = HEAP_BASE;
-
-        while offset - HEAP_BASE < metadata.size {
-            let free: &FreeBlock = unsafe { & *(self.heap.wrapping_add(offset) as *const FreeBlock) };
-            if free.taken == IsTaken::NotTaken {
-                println!("{}:{}", offset - HEAP_BASE + 8, free.size);
-                offset += 8 + free.size as usize;
-            } else if free.taken == IsTaken::Taken {
-                offset += 8 + free.size as usize;
-            } else {
-                // We've reached the end of the set of blocks
-                break;
-            }
-        }
-
-    }
-
-    fn waste(&self) {
-        let metadata: &FreeListMeta = unsafe { & *(self.heap as *const FreeListMeta) };
-        println!("{}", metadata.waste);
     }
 }
 
@@ -283,17 +276,15 @@ fn main() {
         if l.is_empty() {
             continue;
         }
-        let cmd: Vec<&str> = l.split(" ").collect();
+        let cmd: Vec<&str> = l.split(' ').collect();
 
         match cmd[0] {
             "INIT" => alloc.init(cmd[1].parse().unwrap()).expect("Init failed"),
             "ALLOC" => alloc.alloc(cmd[1].parse().unwrap()),
             "FREE" => alloc.free(cmd[1].parse().unwrap()),
-            "FREELIST" => alloc.free_list(),
-            "WASTE" => alloc.waste(),
             _ => {}
-        };
+        }
 
-        //println!("{}", alloc);
+        // println!("{}", alloc);
     }
 }
