@@ -15,6 +15,15 @@ enum IsTaken {
     NotTaken = 0xDEAD_C0DE,
 }
 
+impl fmt::Display for IsTaken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IsTaken::Taken => write!(f, "used"),
+            IsTaken::NotTaken => write!(f, "free"),
+        }
+    }
+}
+
 #[derive(Debug, TryFromBytes, IntoBytes, KnownLayout, Immutable)]
 #[repr(C)]
 struct UsedBlock {
@@ -153,6 +162,24 @@ impl FreeList {
         Ok(())
     }
 
+    fn print_blocks(&self) {
+        if self.heap.is_null() {
+            println!("OOM");
+        }
+
+        let metadata: &mut FreeListMeta = unsafe { &mut *(self.heap.cast::<FreeListMeta>()) };
+        let mut addr = HEAP_BASE;
+        while addr < metadata.size {
+            let cur_block: &FreeBlock = unsafe {
+                & *(self.heap.add(usize::try_from(addr).unwrap()).cast::<FreeBlock>())
+            };
+
+            println!("{}:{}:{}", addr, cur_block.size, cur_block.taken);
+
+            addr += cur_block.size + HEADER_SZ;
+        }
+    }
+
     fn alloc(&mut self, size: u32) {
         if self.heap.is_null() {
             println!("OOM");
@@ -282,6 +309,7 @@ fn main() {
             "INIT" => alloc.init(cmd[1].parse().unwrap()).expect("Init failed"),
             "ALLOC" => alloc.alloc(cmd[1].parse().unwrap()),
             "FREE" => alloc.free(cmd[1].parse().unwrap()),
+            "BLOCKS" => alloc.print_blocks(),
             _ => {}
         }
 
